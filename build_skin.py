@@ -28,6 +28,7 @@ PINK = (236, 140, 150, 255)
 
 EXPRESSIONS = {  # 文件名 -> 中文说明
     "smile": "微笑",
+    "grin": "嘿嘿笑",
     "laugh": "哈哈大笑",
     "angry": "生气",
     "glance": "偷偷瞄",
@@ -281,7 +282,7 @@ def make_preview(hw, hh, sw, sh, pos):
     for _ in range(22):
         star(d, rnd.uniform(0, W), rnd.uniform(0, H), rnd.uniform(3, 6), (240, 215, 150, 255))
     # 上排：表情一字排开
-    eggs = [naidan(n, height=66) for n in EXPRESSIONS]
+    eggs = [naidan(n, height=60) for n in EXPRESSIONS]
     gap = (W - 40 - sum(e.width for e in eggs)) / (len(eggs) - 1)
     x = 20
     for e in eggs:

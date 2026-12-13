@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """奶蛋参数化 3D 模型 + 软件光线步进渲染器（纯 numpy，无 AI 模型）。
 
-模型参数是从参考表情图中量出来的核心特征：
-  - 体型：上窄下宽的团子，最宽处约在自上而下 55%，宽高比约 1.05
-  - 五官：眼睛在自上而下约 30%、两眼各距中线约 15% 身宽；嘴在约 40%，宽约 20% 身宽
-  - 小部件：两侧斜向下的小短手、底部两只小圆脚
-  - 材质：哑光芥末黄，柔和顶光，暗部偏暖
-用法：python3 tools/naidan_model.py [输出目录]   -> 渲染全部表情为透明 PNG
+所有部件都是真实几何体（SDF），不是贴图：
+  - 身体：两个椭球平滑融合成上窄下宽的软糖形
+  - 手：两侧斜向下的扁平小短鳍；脚：藏在身体下方略靠前的小圆墩
+  - 眼睛：嵌在身体里的玻璃珠（黑瞳孔 + 浅绿虹膜 + 镜面高光），周围有一圈肉褶
+  - 嘴：在身体上雕出来的浅沟；大笑时挖出嘴腔并放入舌头
+  - 生气：斜向下压的眉肉；闭眼/笑眼：雕出来的弧形眼缝
+用法：python3 tools/naidan_model.py [输出目录] [表情名...]
 """
 import os, sys, math
 import numpy as np
@@ -17,23 +18,33 @@ F = np.float32
 # ---------------- 颜色（取自参考图） ----------------
 C_SHADOW = np.array([122, 82, 14], F)
 C_MID = np.array([206, 156, 44], F)
-C_LIT = np.array([232, 188, 88], F)
+C_LIT = np.array([234, 190, 90], F)
 C_HI = np.array([250, 222, 150], F)
 C_BOUNCE = np.array([170, 120, 40], F)
-C_PUPIL = np.array([16, 24, 20], F)
-C_IRIS = np.array([84, 124, 80], F)
-C_IRIS_EDGE = np.array([44, 70, 40], F)
-C_MOUTH = np.array([96, 60, 22], F)
-C_MOUTH_IN = np.array([92, 30, 30], F)
-C_TONGUE = np.array([196, 110, 110], F)
+C_PUPIL = np.array([12, 16, 14], F)
+C_IRIS = np.array([150, 176, 132], F)    # 浅绿偏白的虹膜外圈
+C_IRIS_IN = np.array([70, 104, 72], F)   # 靠近瞳孔的深绿
+C_SCLERA = np.array([228, 226, 210], F)
+C_GROOVE = np.array([120, 74, 20], F)
+C_MOUTH_IN = np.array([110, 34, 30], F)
+C_TONGUE = np.array([178, 100, 102], F)
 
 
 # ---------------- SDF 基元 ----------------
 def sd_ellipsoid(p, c, r):
-    q = (p - np.asarray(c, F)) / np.asarray(r, F)
-    k0 = np.linalg.norm(q, axis=-1)
-    k1 = np.linalg.norm(q / np.asarray(r, F), axis=-1)
+    # 按分量计算，比 np.linalg.norm(axis=-1) 快得多
+    rx, ry, rz = float(r[0]), float(r[1]), float(r[2])
+    qx = (p[..., 0] - float(c[0])) / rx
+    qy = (p[..., 1] - float(c[1])) / ry
+    qz = (p[..., 2] - float(c[2])) / rz
+    k0 = np.sqrt(qx * qx + qy * qy + qz * qz)
+    k1 = np.sqrt((qx / rx) ** 2 + (qy / ry) ** 2 + (qz / rz) ** 2)
     return k0 * (k0 - 1.0) / np.maximum(k1, 1e-6)
+
+
+def sd_sphere(p, c, r):
+    dx = p[..., 0] - float(c[0]); dy = p[..., 1] - float(c[1]); dz = p[..., 2] - float(c[2])
+    return np.sqrt(dx * dx + dy * dy + dz * dz) - r
 
 
 def smin(a, b, k):
@@ -41,58 +52,254 @@ def smin(a, b, k):
     return b + (a - b) * h - k * h * (1.0 - h)
 
 
-def rot_z(p, ang, center):
+def smax(a, b, k):
+    return -smin(-a, -b, k)
+
+
+def rot(p, center, ax="z", ang=0.0):
     c, s = math.cos(ang), math.sin(ang)
     q = p - np.asarray(center, F)
-    x = q[..., 0] * c - q[..., 1] * s
-    y = q[..., 0] * s + q[..., 1] * c
-    return np.stack([x, y, q[..., 2]], -1) + np.asarray(center, F)
+    x, y, z = q[..., 0], q[..., 1], q[..., 2]
+    if ax == "z":
+        x, y = x * c - y * s, x * s + y * c
+    elif ax == "y":
+        x, z = x * c + z * s, -x * s + z * c
+    else:
+        y, z = y * c - z * s, y * s + z * c
+    return np.stack([x, y, z], -1) + np.asarray(center, F)
+
+
+def sd_polyline(p, pts, radii):
+    """到一串胶囊（折线，每段半径线性变化）的距离。"""
+    best = None
+    for i in range(len(pts) - 1):
+        a, b = pts[i], pts[i + 1]
+        ba = b - a
+        pa = p - a
+        h = np.clip((pa @ ba) / float(ba @ ba), 0, 1)
+        d = np.linalg.norm(pa - h[..., None] * ba, axis=-1) - (radii[i] + (radii[i + 1] - radii[i]) * h)
+        best = d if best is None else np.minimum(best, d)
+    return best
 
 
 DEFAULT = dict(
-    squash=1.0,        # 竖向压缩（大笑蹲下时 <1）
-    arm_angle=-0.55,   # 小手角度（弧度，负值=斜向下）
-    arm_pos=(0.90, -0.08, 0.12),
-    arm_in=0.0,        # 小手向身体前方收（叉腰/抱肚子）
-    feet=True,
+    # 体型：由 tools/fit.py 用 7 个原版 GIF 的参考帧拟合得到
+    body_lo_y=-0.188, body_lo_r=(0.989, 0.724, 0.776), body_lo_rb=0.74,   # rb：下半身底部的竖向半径（越小底越平）
+    body_up_y=0.217, body_up_r=(0.803, 0.755, 0.755), body_k=0.439,
+    arm_x=0.842, arm_thick=0.136,
+    feet_x=0.42, feet_y=-0.8, feet_r=(0.204, 0.14, 0.19),
+    squash=1.0,
     yaw=0.0, roll=0.0, pitch=0.0,
-    # 五官
-    eye_y=0.44, eye_dx=0.33, eye_r=0.115, pupil=(0.0, 0.0),
-    eye_mode="open",   # open / closed / angry / squint
-    mouth="smile",     # smile / line / frown / open / crooked / o
-    mouth_y=0.30, mouth_w=0.17, mouth_curve=0.8,
+    # 手：附着高度、朝向（绕 z 轴，负=向下）、前后摆（绕 y 轴）、长度、姿势
+    arm_y=0.072, arm_angle=-0.62, arm_swing=0.15, arm_len=0.19,
+    arm_pose="side",   # side / hips / belly
+    feet=True, feet_forward=0.30,
+    # 眼睛
+    eye_y=0.422, eye_dx=0.315, eye_r=0.10, gaze=(0.0, 0.0), iris_size=1.0,
+    eye_mode="open",   # open / happy / closed / angry / none
+    sclera=False,
+    # 嘴
+    mouth="smile",     # smile / line / frown / crooked / grin / open / o
+    mouth_y=0.244, mouth_w=0.19, mouth_curve=0.9,
+    open_hw=0.40, open_depth=0.40, open_corner=0.35, open_lip=0.07,   # 张嘴：半宽、深度、嘴角上翘、上唇厚度
+    cheeks=0.0,
     tail=True,
 )
 
 
 class Naidan:
-    def __init__(self, **kw):
-        self.p = dict(DEFAULT, **kw)
+    def __init__(self, lite=False, anchors=None, **kw):
+        """lite=True：只算轮廓和五官定位点（拟合用），跳过嘴沟、眼缝曲线。
+        anchors：预先算好的 (eyes, mouth_z)，体型不变时可复用。"""
+        self.p = P = dict(DEFAULT, **kw)
+        # 先在“无五官的身体”上找正面表面点，把五官贴合到曲面上
+        self._prep = True
+        if anchors is not None:
+            self.eyes, self._mz = anchors
+        else:
+            self.eyes = []
+            for sgn in (-1, 1):
+                x, y = sgn * P["eye_dx"], P["eye_y"]
+                z = self._surface_z(x, y)
+                n = self._normal(np.array([x, y, z], F))
+                self.eyes.append((np.array([x, y, z], F), n))
+            self._mz = self._surface_z(0.0, P["mouth_y"])
+        self.mouth_pts, self.mouth_r = (None, None) if lite else self._mouth_curve()
+        self.lip_pts, self.lip_r = (None, None) if (lite or P["mouth"] not in ("open", "grin") or P["open_lip"] <= 0) else self._lip_curve()
+        self.lid_curves = []
+        if P["eye_mode"] in ("happy", "closed") and not lite:
+            for (c, n) in self.eyes:
+                self.lid_curves.append(self._lid_curve(c, happy=P["eye_mode"] == "happy"))
+        self._prep = False
 
-    # 模型空间 SDF
-    def sdf(self, p):
+    # ---------- 身体（不含五官） ----------
+    def body(self, q):
         P = self.p
-        q = p.copy()
-        q[..., 1] = q[..., 1] / P["squash"]
-        lower = sd_ellipsoid(q, (0, -0.20, 0), (0.98, 0.74, 0.84))
-        upper = sd_ellipsoid(q, (0, 0.22, 0), (0.86, 0.76, 0.74))
-        d = smin(lower, upper, 0.45)
-        ax, ay, az = P["arm_pos"]
+        # 下半身：上下两半用不同的竖向半径，底部可以单独压平
+        qq = q.copy()
+        below = q[..., 1] < P["body_lo_y"]
+        k = P["body_lo_r"][1] / P["body_lo_rb"]
+        qq[..., 1] = np.where(below, P["body_lo_y"] + (q[..., 1] - P["body_lo_y"]) * k, q[..., 1])
+        lower = sd_ellipsoid(qq, (0, P["body_lo_y"], 0), P["body_lo_r"]) / np.where(below, max(k, 1.0), 1.0)
+        upper = sd_ellipsoid(q, (0, P["body_up_y"], 0), P["body_up_r"])
+        d = smin(lower, upper, P["body_k"])
         for sgn in (-1, 1):
-            c = (sgn * ax, ay, az + P["arm_in"] * 0.25)
-            qa = rot_z(q, -sgn * P["arm_angle"], c)
-            arm = sd_ellipsoid(qa, c, (0.27 - 0.07 * P["arm_in"], 0.15, 0.16))
-            d = smin(d, arm, 0.10)
+            if P["arm_pose"] == "side":
+                # 扁平小短鳍：从身体两侧中段斜向下伸出
+                ax = P["arm_x"]
+                c = (sgn * ax, P["arm_y"], 0.05)
+                qa = rot(q, c, "z", -sgn * P["arm_angle"])
+                qa = rot(qa, c, "y", sgn * P["arm_swing"])
+                cc = (sgn * (ax + P["arm_len"] * 0.55), P["arm_y"], 0.05)
+                arm = sd_ellipsoid(qa, cc, (P["arm_len"], P["arm_thick"], P["arm_thick"] * 0.76))
+                d = smin(d, arm, 0.14)
+            elif P["arm_pose"] == "hips":
+                # 叉腰：手肘外撑，手尖收回贴在腰上
+                c = (sgn * 0.88, -0.02, -0.02)
+                qa = rot(q, c, "z", sgn * 0.55)
+                arm = sd_ellipsoid(qa, (sgn * 0.98, -0.02, -0.02), (0.20, 0.12, 0.10))
+                d = smin(d, arm, 0.12)
+            else:
+                # 抱肚子：小手收到肚子前面
+                c = (sgn * 0.72, -0.30, 0.42)
+                qa = rot(q, c, "y", -sgn * 0.75)
+                qa = rot(qa, c, "z", sgn * 0.25)
+                arm = sd_ellipsoid(qa, c, (0.22, 0.11, 0.09))
+                d = smin(d, arm, 0.07)
         if P["feet"]:
             for sgn in (-1, 1):
-                foot = sd_ellipsoid(q, (sgn * 0.40, -0.90, 0.22), (0.16, 0.13, 0.16))
-                d = smin(d, foot, 0.10)
+                foot = sd_ellipsoid(q, (sgn * P["feet_x"], P["feet_y"], P["feet_forward"]), P["feet_r"])
+                d = smin(d, foot, 0.14)
         if P["tail"]:
-            d = smin(d, sd_ellipsoid(q, (0, -0.05, -0.84), (0.13, 0.11, 0.10)), 0.06)
-        return d * min(1.0, P["squash"])
+            d = smin(d, sd_ellipsoid(q, (0, -0.10, -0.82), (0.12, 0.10, 0.09)), 0.07)
+        if P["cheeks"] > 0:
+            # 大笑时被挤上去的两颊
+            for sgn in (-1, 1):
+                cc = (sgn * 0.33, P["mouth_y"] + 0.10, 0.54)
+                d = smin(d, sd_ellipsoid(q, cc, (0.17, 0.11, 0.14)), P["cheeks"])
+        if P["eye_mode"] == "angry" and not self._prep:
+            # 斜向下压的眉肉：内低外高
+            for sgn, (c, n) in zip((-1, 1), self.eyes):
+                er = P["eye_r"]
+                bc = c + np.array([-sgn * 0.035, er * 0.55, -0.01], F)
+                qb = rot(q, bc, "z", -sgn * 0.50)
+                d = smin(d, sd_ellipsoid(qb, bc, (er * 2.1, er * 0.72, er * 0.85)), 0.05)
+        return d
+
+    def _surface_z(self, x, y):
+        z = 1.5
+        for _ in range(40):
+            d = float(self.body(np.array([[x, y, z]], F))[0])
+            z -= d
+            if abs(d) < 1e-5:
+                break
+        return z
+
+    def _normal(self, p):
+        e = 1e-3
+        f = lambda v: float(self.body(np.array([v], F))[0])
+        g = np.array([f(p + [e, 0, 0]) - f(p - [e, 0, 0]),
+                      f(p + [0, e, 0]) - f(p - [0, e, 0]),
+                      f(p + [0, 0, e]) - f(p - [0, 0, e])], F)
+        return g / np.linalg.norm(g)
+
+    def _mouth_curve(self):
+        P = self.p
+        kind = P["mouth"]
+        if kind in ("open", "grin", "o"):
+            return None, None
+        mw, my, mc = P["mouth_w"], P["mouth_y"], P["mouth_curve"]
+        c = {"smile": mc, "frown": -mc * 1.3, "line": 0.25, "crooked": 0.0}[kind]
+        tilt = -0.28 if kind == "crooked" else 0.0
+        pts, rr = [], []
+        for t in np.linspace(-1, 1, 13):
+            x = t * mw
+            y = my + c * x * x + tilt * x
+            pts.append(np.array([x, y, self._surface_z(x, y) + 0.004], F))
+            rr.append(0.020 * (1 - 0.6 * t * t) + 0.006)
+        return pts, rr
+
+    def _lip_curve(self):
+        P = self.p
+        hw, top, th = P["open_hw"], P["mouth_y"], P["open_lip"]
+        pts, rr = [], []
+        for t in np.linspace(-1.08, 1.08, 15):
+            x = t * hw
+            y = top + P["open_corner"] * x * x + th * 0.25
+            pts.append(np.array([x, y, self._surface_z(x, y) - th * 0.55], F))
+            rr.append(th * (1 - 0.7 * min(1, abs(t)) ** 2))
+        return pts, rr
+
+    def _lid_curve(self, c, happy):
+        er = self.p["eye_r"]
+        pts, rr = [], []
+        for t in np.linspace(-1, 1, 11):
+            x = c[0] + t * er * 1.05
+            y = c[1] + (1 if happy else -1) * (0.55 * er * (1 - t * t)) - (0.15 * er if happy else -0.1 * er)
+            pts.append(np.array([x, y, self._surface_z(x, y) + 0.003], F))
+            rr.append(0.017 * (1 - 0.55 * t * t) + 0.005)
+        return pts, rr
+
+    # ---------- 五官部件 ----------
+    def eye_centers(self):
+        er = self.p["eye_r"]
+        return [(c - n * er * 0.55, n) for (c, n) in self.eyes]
+
+    def parts(self, q):
+        P = self.p
+        q = q.copy()
+        q[..., 1] = q[..., 1] / P["squash"]
+        body = self.body(q)
+        res = {}
+        er = P["eye_r"]
+        if P["eye_mode"] in ("open", "angry"):
+            eye = sock = None
+            for ce, n in self.eye_centers():
+                e = sd_sphere(q, ce, er)
+                s = sd_sphere(q, ce, er * 1.12)  # 眼窝：比眼球略大，形成一圈肉褶
+                eye = e if eye is None else np.minimum(eye, e)
+                sock = s if sock is None else np.minimum(sock, s)
+            body = smax(body, -sock, 0.035)
+            res["eye"] = eye
+        g = None
+        if self.mouth_pts is not None:
+            g = sd_polyline(q, self.mouth_pts, self.mouth_r)
+        for pts, rr in self.lid_curves:
+            gl = sd_polyline(q, pts, rr)
+            g = gl if g is None else np.minimum(g, gl)
+        if g is not None:
+            body = smax(body, -g, 0.012)
+            res["groove"] = g
+        if P["mouth"] in ("open", "grin"):
+            hw, dep, top = P["open_hw"], P["open_depth"], P["mouth_y"]
+            mz = self._mz
+            # 嘴腔：上沿是中间平、嘴角上翘的弧线，下沿是深圆弧
+            c = np.array([0, top, mz - 0.10], F)
+            cav = sd_ellipsoid(q, c, (hw, dep, 0.26))
+            cav = smax(cav, q[..., 1] - (top + P["open_corner"] * q[..., 0] ** 2), 0.02)
+            if self.lip_pts is not None:
+                # 上唇：沿上沿走的一条肉卷，两端收细，向前凸出盖住嘴腔上沿
+                body = smin(body, sd_polyline(q, self.lip_pts, self.lip_r), 0.05)
+            body = smax(body, -cav, 0.035)
+            res["cavity"] = cav
+            tg = sd_ellipsoid(q, (0, top - dep * 0.80, mz - 0.20), (hw * 0.58, dep * 0.26, 0.16))
+            res["tongue"] = smax(tg, cav + 0.004, 0.01)
+        elif P["mouth"] == "o":
+            cav = sd_ellipsoid(q, (0, P["mouth_y"], self._mz), (0.04, 0.032, 0.05))
+            body = smax(body, -cav, 0.01)
+            res["cavity"] = cav
+        d = body
+        if "eye" in res:
+            d = np.minimum(d, res["eye"])
+        if "tongue" in res:
+            d = np.minimum(d, res["tongue"])
+        res["all"] = d * min(1.0, P["squash"])
+        return res
+
+    def sdf(self, q):
+        return self.parts(q)["all"]
 
     def to_model(self, p):
-        """世界坐标 -> 模型坐标（先 roll，再 pitch，再 yaw 的逆变换）。"""
         P = self.p
         x, y, z = p[..., 0], p[..., 1], p[..., 2]
         a = -P["yaw"]
@@ -106,213 +313,200 @@ class Naidan:
     def sdf_world(self, p):
         return self.sdf(self.to_model(p))
 
+    def body_world(self, p):
+        """只有身体轮廓（不含五官）的世界坐标 SDF，拟合轮廓时用，速度快。"""
+        q = self.to_model(p)
+        q[..., 1] = q[..., 1] / self.p["squash"]
+        return self.body(q) * min(1.0, self.p["squash"])
 
-# ---------------- 五官贴花（在模型空间的正面上绘制） ----------------
+    def to_world(self, m):
+        """模型坐标 -> 世界坐标（to_model 的逆变换）。"""
+        P = self.p
+        x, y, z = m[..., 0], m[..., 1], m[..., 2]
+        a = P["roll"]
+        x, y = x * math.cos(a) - y * math.sin(a), x * math.sin(a) + y * math.cos(a)
+        a = P["pitch"]
+        y, z = y * math.cos(a) - z * math.sin(a), y * math.sin(a) + z * math.cos(a)
+        a = P["yaw"]
+        x, z = x * math.cos(a) + z * math.sin(a), -x * math.sin(a) + z * math.cos(a)
+        return np.stack([x, y, z], -1).astype(F)
+
+    def landmarks(self):
+        """眼睛中心、嘴中心在世界坐标中的位置，以及是否朝向镜头。"""
+        P = self.p
+        my = P["mouth_y"] - (P["open_depth"] * 0.5 if P["mouth"] in ("open", "grin") else 0.0)
+        pts = [c.copy() for (c, n) in self.eyes] + [np.array([0, my, self._mz], F)]
+        nrm = [n for (c, n) in self.eyes] + [np.array([0, 0, 1], F)]
+        out = []
+        for pt, n in zip(pts, nrm):
+            pt = pt.copy(); pt[1] *= P["squash"]
+            w = self.to_world(pt[None])[0]
+            wn = self.to_world(n[None])[0]
+            out.append((w, wn[2] > 0.25))
+        return out
+
+
 def smoothstep(e0, e1, x):
     t = np.clip((x - e0) / (e1 - e0), 0, 1)
     return t * t * (3 - 2 * t)
 
 
-def face_decal(m, front, P, aa):
-    """返回 (颜色, 覆盖度, 阴影系数)；m 为模型空间命中点。"""
-    x, y = m[..., 0], m[..., 1] / P["squash"]
-    col = np.zeros(m.shape[:-1] + (3,), F)
-    cov = np.zeros(m.shape[:-1], F)
-    shade = np.ones(m.shape[:-1], F)
+# ---------------- 着色 ----------------
+def shade(model, p, nrm, view, L, L2, rng):
+    P = model.p
+    m = model.to_model(p)
+    parts = model.parts(m)
+    mq = m.copy(); mq[:, 1] /= P["squash"]
+    n = len(p)
+    ao = np.ones(n, F)
+    for k, w in ((0.04, 1.0), (0.10, 0.7), (0.22, 0.4)):
+        ao -= w * np.clip(k - model.sdf_world(p + nrm * k), 0, None) / k * 0.45
+    ao = np.clip(ao, 0.30, 1)
+    diff = np.clip((nrm @ L + 0.30) / 1.30, 0, 1)
+    fill = np.clip(nrm @ L2, 0, 1) * 0.25
+    bounce = np.clip(-nrm[:, 1], 0, 1) * 0.25
+    lum = np.clip(diff * 0.85 + fill, 0, 1)
+    col = np.where(lum[:, None] < 0.5,
+                   C_SHADOW + (C_MID - C_SHADOW) * (lum[:, None] / 0.5),
+                   C_MID + (C_LIT - C_MID) * ((lum[:, None] - 0.5) / 0.5))
+    col = col + (C_BOUNCE - col) * bounce[:, None] * 0.5
+    H = L + view; H /= np.linalg.norm(H)
+    col = col + (C_HI - col) * (np.clip(nrm @ H, 0, 1) ** 18)[:, None] * 0.30
+    col *= (1 + rng.normal(0, 0.010, n).astype(F))[:, None]
 
-    def put(mask_cov, color):
-        nonlocal col, cov
-        mask_cov = mask_cov * front
-        col = col * (1 - mask_cov[..., None]) + color * mask_cov[..., None]
-        cov = np.maximum(cov, mask_cov)
+    # 嘴沟 / 眼缝：沟底颜色加深
+    if "groove" in parts:
+        w = 1 - smoothstep(-0.004, 0.006, parts["groove"])
+        col = col * (1 - w[:, None]) + (C_GROOVE * (0.6 + 0.4 * diff[:, None])) * w[:, None]
+    if "cavity" in parts:
+        w = 1 - smoothstep(-0.006, 0.004, parts["cavity"])
+        col = col * (1 - w[:, None]) + (C_MOUTH_IN * (0.45 + 0.55 * ao[:, None]) / np.maximum(ao[:, None], 0.5)) * w[:, None]
+    if "tongue" in parts:
+        w = 1 - smoothstep(0.0, 0.004, parts["tongue"])
+        col = col * (1 - w[:, None]) + (C_TONGUE * (0.7 + 0.3 * diff[:, None]) / np.maximum(ao[:, None], 0.5)) * w[:, None]
+    col *= ao[:, None]
 
-    er, ey, edx = P["eye_r"], P["eye_y"], P["eye_dx"]
-    px, py = P["pupil"]
-    for sgn in (-1, 1):
-        ex = sgn * edx
-        dx, dy = x - ex, y - ey
-        dist = np.sqrt(dx * dx + dy * dy)
-        mode = P["eye_mode"]
-        # 眼窝：轻微凹陷，睁眼时才有
-        if mode in ("open", "squint"):
-            shade *= 1 - 0.12 * front * (1 - smoothstep(er * 1.0, er * 1.7, dist))
-        if mode in ("closed", "happy"):
-            # closed：向下弯的眼皮线 ∪；happy：笑眯眯的 ∩
-            k = 1.0 if mode == "happy" else -1.0
-            cy = -k * er * 0.9
-            arc = np.abs(np.sqrt(dx ** 2 + (dy - cy) ** 2) - er * 1.1)
-            side = (k * (dy - cy) > er * 0.55)
-            tw = 0.018 * (1 - 0.5 * np.clip(np.abs(dx) / er, 0, 1))
-            put((1 - smoothstep(tw, tw + aa, arc)) * side * (np.abs(dx) < er * 1.05), C_PUPIL)
-            continue
-        if mode == "angry":
-            # 斜着的细长黑眼缝（内低外高），上面压一道眉肉褶
-            a = sgn * 0.42
-            ca, sa = math.cos(a), math.sin(a)
-            u = dx * ca + dy * sa
-            v = -dx * sa + dy * ca
-            slit = np.sqrt((u / (er * 1.05)) ** 2 + (v / (er * 0.42)) ** 2)
-            put(1 - smoothstep(1 - aa / er * 1.5, 1 + aa / er * 1.5, slit), C_PUPIL)
-            hl = np.sqrt(((u + er * 0.35) / (er * 0.16)) ** 2 + ((v - er * 0.08) / (er * 0.10)) ** 2)
-            put((1 - smoothstep(1 - aa / er * 4, 1 + aa / er * 4, hl)) * 0.6, np.array([230, 230, 220], F))
-            brow_v = v - er * 0.75
-            fold = np.exp(-(brow_v / (er * 0.28)) ** 2) * np.exp(-(u / (er * 1.6)) ** 2)
-            shade *= 1 - 0.30 * front * fold
-            lift = np.exp(-((v - er * 1.25) / (er * 0.35)) ** 2) * np.exp(-(u / (er * 1.6)) ** 2)
-            shade *= 1 + 0.10 * front * lift
-            continue
-        eye = 1 - smoothstep(er - aa, er + aa, dist)
-        if mode == "squint":
-            eye = eye * smoothstep(-aa, aa, -(dy - 0.35 * er))
-        ix, iy = dx - px * er * 0.42, dy - py * er * 0.42
-        idist = np.sqrt(ix * ix + iy * iy)
-        # 柔和的绿色虹膜：中间亮、向外渐暗，没有硬边
-        iris_col = C_IRIS + (C_IRIS_EDGE - C_IRIS) * smoothstep(er * 0.62, er * 1.0, idist)[..., None]
-        pupil = 1 - smoothstep(er * 0.58 - aa * 1.5, er * 0.58 + aa * 1.5, idist)
-        eye_col = iris_col * (1 - pupil[..., None]) + C_PUPIL * pupil[..., None]
-        hd = np.sqrt((ix + er * 0.28) ** 2 + (iy - er * 0.30) ** 2)
-        hi = (1 - smoothstep(er * 0.12 - aa, er * 0.12 + aa, hd)) * 0.7
-        hd2 = np.sqrt((ix - er * 0.25) ** 2 + (iy + er * 0.28) ** 2)
-        hi2 = (1 - smoothstep(er * 0.07 - aa, er * 0.07 + aa, hd2)) * 0.7
-        eye_col = eye_col + (np.array([255, 255, 255], F) - eye_col) * np.maximum(hi, hi2)[..., None] * 0.95
-        eye_soft = eye * (1 - 0.30 * smoothstep(er * 0.8, er, dist))
-        put(eye_soft, eye_col)
-        glow = (1 - smoothstep(er * 0.95, er * 1.4, dist)) * (1 - eye) * 0.15
-        put(glow, C_IRIS)
-
-    mx, my, mw, mc = 0.0, P["mouth_y"], P["mouth_w"], P["mouth_curve"]
-    dx = x - mx
-    t = 0.014
-    if P["mouth"] in ("smile", "frown", "line", "crooked"):
-        c = {"smile": mc, "frown": -mc, "line": 0.25, "crooked": 0.0}[P["mouth"]]
-        tilt = -0.55 if P["mouth"] == "crooked" else 0.0
-        cy = my + c * dx * dx + tilt * dx
-        # 线宽向两端变细
-        tt = t * (1 - 0.55 * (np.abs(dx) / mw) ** 2)
-        line = (1 - smoothstep(tt, tt + aa, np.abs(y - cy))) * (1 - smoothstep(mw - aa, mw + aa, np.abs(dx)))
-        put(line, C_MOUTH)
-    elif P["mouth"] == "open":
-        # 大笑：上沿平缓、下沿深弧的 D 形嘴
-        w = mw * 1.9
-        top = my + 0.04 + 0.35 * dx * dx
-        bot = my - 0.30 * np.sqrt(np.clip(1 - (dx / w) ** 2, 0, 1)) + 0.04
-        inside = smoothstep(-aa, aa, top - y) * smoothstep(-aa, aa, y - bot) * (1 - smoothstep(w - aa, w + aa, np.abs(dx)))
-        tongue_d = np.sqrt((dx / (w * 0.55)) ** 2 + ((y - (bot + 0.03)) / 0.10) ** 2)
-        tongue = 1 - smoothstep(1 - aa * 8, 1 + aa * 8, tongue_d)
-        col_in = C_MOUTH_IN[None] * (1 - tongue[..., None]) + C_TONGUE * tongue[..., None]
-        put(inside, col_in.reshape(inside.shape + (3,)))
-        # 嘴上沿的肉褶阴影
-        shade *= 1 - 0.18 * front * (1 - smoothstep(0, 0.05, np.abs(y - top - 0.03))) * (np.abs(dx) < w)
-    elif P["mouth"] == "o":
-        d = np.sqrt((dx / 0.045) ** 2 + ((y - my) / 0.035) ** 2)
-        put(1 - smoothstep(1 - aa * 20, 1 + aa * 20, d), C_MOUTH)
-    return col, cov, shade
+    # 眼睛：玻璃珠
+    if "eye" in parts:
+        we = 1 - smoothstep(0.0, 0.004, parts["eye"])
+        if we.max() > 0:
+            er = P["eye_r"]
+            gx, gy = P["gaze"]
+            ecol = np.zeros((n, 3), F)
+            for ce, nn in model.eye_centers():
+                rel = mq - ce
+                dist = np.linalg.norm(rel, axis=-1)
+                dn = rel / (dist[:, None] + 1e-9)
+                gdir = nn + np.array([gx * 0.45, gy * 0.45, 0], F)
+                gdir /= np.linalg.norm(gdir)
+                ang = np.arccos(np.clip(dn @ gdir, -1, 1))
+                isz = P["iris_size"]
+                pupil = 1 - smoothstep(0.50 * isz, 0.58 * isz, ang)
+                iris = 1 - smoothstep(0.80 * isz, 0.98 * isz, ang)
+                base = C_SCLERA if P["sclera"] else C_IRIS * 0.8
+                ic = C_IRIS_IN + (C_IRIS - C_IRIS_IN) * smoothstep(0.55 * isz, 0.85 * isz, ang)[:, None]
+                if P["eye_mode"] == "angry":
+                    ic = ic * 0.35; base = base * 0.35
+                c1 = base * (1 - iris[:, None]) + ic * iris[:, None]
+                c1 = c1 * (1 - pupil[:, None]) + C_PUPIL * pupil[:, None]
+                ecol = np.where((dist < er * 1.3)[:, None], c1, ecol)
+            ecol = ecol * (0.55 + 0.45 * np.clip(nrm @ L, 0, 1))[:, None] * (0.5 + 0.5 * ao[:, None])
+            Hf = L2 + view; Hf /= np.linalg.norm(Hf)
+            gloss = (np.clip(nrm @ H, 0, 1) ** 140
+                     + 0.5 * np.clip(nrm @ Hf, 0, 1) ** 220
+                     + 0.25 * (1 - np.clip(nrm @ view, 0, 1)) ** 3)
+            ecol = ecol + (255 - ecol) * np.clip(gloss, 0, 1)[:, None]
+            col = col * (1 - we[:, None]) + ecol * we[:, None]
+    return col
 
 
 # ---------------- 渲染 ----------------
-def render(model, size=512, ss=3, chunk=60000):
-    P = model.p
-    N = size * ss
-    span = 2.6  # 世界坐标可视范围 [-1.3, 1.3]
-    px = span / N
-    aa = px * 1.2
-    ys, xs = np.mgrid[0:N, 0:N].astype(F)
-    wx = (xs + 0.5) * px - span / 2
-    wy = span / 2 - (ys + 0.5) * px - 0.02
-    wx, wy = wx.ravel(), wy.ravel()
-    rgb = np.zeros((N * N, 3), F)
-    alpha = np.zeros(N * N, F)
+def _trace(model, wx, wy, chunk=40000):
+    """对一批正交光线（世界坐标 x, y）做光线步进并着色，返回 (rgb, alpha)。"""
+    n_all = wx.size
+    rgb = np.zeros((n_all, 3), F)
+    alpha = np.zeros(n_all, F)
     L = np.array([-0.45, 0.70, 0.55], F); L /= np.linalg.norm(L)
     L2 = np.array([0.6, -0.1, 0.8], F); L2 /= np.linalg.norm(L2)
+    view = np.array([0, 0, 1], F)
     rng = np.random.default_rng(7)
-
-    for s in range(0, N * N, chunk):
-        e = min(s + chunk, N * N)
+    for s in range(0, n_all, chunk):
+        e = min(s + chunk, n_all)
         n = e - s
-        o = np.stack([wx[s:e], wy[s:e], np.full(n, 2.0, F)], -1)
+        o = np.stack([wx[s:e], wy[s:e], np.full(n, 1.6, F)], -1)
         t = np.zeros(n, F)
         hit = np.zeros(n, bool)
-        active = np.ones(n, bool)
-        for _ in range(90):
+        active = (np.abs(o[:, 0]) < 1.7) & (np.abs(o[:, 1]) < 1.6)
+        for _ in range(110):
             idx = np.nonzero(active)[0]
             if idx.size == 0:
                 break
             p = o[idx].copy(); p[:, 2] -= t[idx]
             d = model.sdf_world(p)
-            t[idx] += d * 0.9
+            t[idx] += d * 0.85
             h = d < 2e-4
             hit[idx[h]] = True
-            gone = (t[idx] > 4.0)
-            active[idx[h | gone]] = False
-        # 覆盖度：用离轮廓最近的距离做软边（在超采样基础上再做一层平滑）
-        p = o.copy(); p[:, 2] -= t
+            active[idx[h | (t[idx] > 3.2)]] = False
         idx = np.nonzero(hit)[0]
         if idx.size == 0:
             continue
-        p = p[idx]
-        eps = 1e-3
-        dx = np.array([eps, 0, 0], F); dy = np.array([0, eps, 0], F); dz = np.array([0, 0, eps], F)
+        p = o[idx].copy(); p[:, 2] -= t[idx]
+        eps = 8e-4
         nrm = np.stack([
-            model.sdf_world(p + dx) - model.sdf_world(p - dx),
-            model.sdf_world(p + dy) - model.sdf_world(p - dy),
-            model.sdf_world(p + dz) - model.sdf_world(p - dz)], -1)
+            model.sdf_world(p + [eps, 0, 0]) - model.sdf_world(p - [eps, 0, 0]),
+            model.sdf_world(p + [0, eps, 0]) - model.sdf_world(p - [0, eps, 0]),
+            model.sdf_world(p + [0, 0, eps]) - model.sdf_world(p - [0, 0, eps])], -1).astype(F)
         nrm /= np.linalg.norm(nrm, axis=-1, keepdims=True) + 1e-9
-        # 环境光遮蔽
-        ao = np.ones(len(idx), F)
-        for k, w in ((0.05, 1.0), (0.12, 0.6), (0.25, 0.35)):
-            ao -= w * np.clip(k - model.sdf_world(p + nrm * k), 0, None) / k * 0.5
-        ao = np.clip(ao, 0.35, 1)
-        diff = np.clip((nrm @ L + 0.30) / 1.30, 0, 1)
-        fill = np.clip(nrm @ L2, 0, 1) * 0.25
-        bounce = np.clip(-nrm[:, 1], 0, 1) * 0.25
-        lum = np.clip(diff * 0.85 + fill, 0, 1)
-        col = np.where(lum[:, None] < 0.5,
-                       C_SHADOW + (C_MID - C_SHADOW) * (lum[:, None] / 0.5),
-                       C_MID + (C_LIT - C_MID) * ((lum[:, None] - 0.5) / 0.5))
-        col = col + (C_BOUNCE - col) * bounce[:, None] * 0.5
-        spec = np.clip(nrm @ ((L + np.array([0, 0, 1], F)) / np.linalg.norm(L + np.array([0, 0, 1], F))), 0, 1) ** 18
-        col = col + (C_HI - col) * spec[:, None] * 0.35
-        col *= ao[:, None]
-        # 细微的哑光颗粒感
-        col *= (1 + rng.normal(0, 0.012, len(idx)).astype(F))[:, None]
-        # 五官
-        m = model.to_model(p)
-        front = smoothstep(0.15, 0.45, m[:, 2] / (np.abs(m[:, 2]) + 0.3) * 1.0) * (m[:, 2] > 0)
-        fcol, fcov, fshade = face_decal(m, front.astype(F), P, aa)
-        col = col * fshade[:, None]
-        fcol = fcol * (0.75 + 0.25 * diff[:, None]) * (0.6 + 0.4 * ao[:, None])
-        col = col * (1 - fcov[:, None]) + fcol * fcov[:, None]
-        rgb[s + idx] = col
+        rgb[s + idx] = shade(model, p.astype(F), nrm, view, L, L2, rng)
         alpha[s + idx] = 1.0
+    return rgb, alpha
 
-    rgb = np.clip(rgb, 0, 255).reshape(N, N, 3)
-    alpha = alpha.reshape(N, N)
-    # 预乘后下采样，保证边缘不发黑
-    pre = np.concatenate([rgb * alpha[..., None], alpha[..., None] * 255], -1).astype(np.float32)
-    img = Image.fromarray(pre[..., :3].astype(np.uint8), "RGB")
-    a_img = Image.fromarray((alpha * 255).astype(np.uint8), "L")
-    rgb_s = np.asarray(img.resize((size, size), Image.BOX)).astype(F)
-    a_s = np.asarray(a_img.resize((size, size), Image.BOX)).astype(F)
+
+def _resolve(rgb, alpha, W, H, ss):
+    """超采样结果按预乘 alpha 缩小，保证边缘不发黑。"""
+    rgb = np.clip(rgb, 0, 255).reshape(H * ss, W * ss, 3)
+    alpha = alpha.reshape(H * ss, W * ss)
+    pre = (rgb * alpha[..., None]).astype(np.uint8)
+    rgb_s = np.asarray(Image.fromarray(pre, "RGB").resize((W, H), Image.BOX)).astype(F)
+    a_s = np.asarray(Image.fromarray((alpha * 255).astype(np.uint8), "L").resize((W, H), Image.BOX)).astype(F)
     a_s = np.asarray(Image.fromarray(a_s.astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.35))).astype(F)
-    rgb_s = rgb_s / np.maximum(a_s[..., None] / 255, 1e-3)
-    rgb_s = np.clip(rgb_s, 0, 255)
-    out = np.dstack([rgb_s, a_s]).astype(np.uint8)
-    im = Image.fromarray(out, "RGBA")
+    rgb_s = np.clip(rgb_s / np.maximum(a_s[..., None] / 255, 1e-3), 0, 255)
+    return Image.fromarray(np.dstack([rgb_s, a_s]).astype(np.uint8), "RGBA")
+
+
+def render(model, size=512, ss=3):
+    """居中渲染（贴纸/皮肤素材用），自动裁掉透明边。"""
+    N = size * ss
+    span = 2.6
+    px = span / N
+    ys, xs = np.mgrid[0:N, 0:N].astype(F)
+    wx = ((xs + 0.5) * px - span / 2).ravel()
+    wy = (span / 2 - (ys + 0.5) * px - 0.02).ravel()
+    del xs, ys
+    im = _resolve(*_trace(model, wx, wy), size, size, ss)
     bb = im.getchannel("A").getbbox()
     return im.crop(bb) if bb else im
 
 
+def render_view(model, W, H, s, tx, ty, ss=2):
+    """按参考帧的像素坐标渲染：像素 (u, v) 对应世界坐标 ((u - tx) / s, (ty - v) / s)。"""
+    vs, us = np.mgrid[0:H * ss, 0:W * ss].astype(F)
+    wx = (((us + 0.5) / ss - tx) / s).ravel()
+    wy = ((ty - (vs + 0.5) / ss) / s).ravel()
+    return _resolve(*_trace(model, wx, wy), W, H, ss)
+
+
 EXPRESSIONS = {
-    "smile":    dict(),
-    "laugh":    dict(mouth="open", eye_mode="happy", mouth_y=0.26, squash=0.93, arm_angle=-0.15, arm_in=0.6,
-                     arm_pos=(0.80, -0.30, 0.30)),
-    "angry":    dict(eye_mode="angry", mouth="frown", mouth_curve=2.2, mouth_w=0.15, eye_y=0.42, arm_angle=0.35, arm_in=0.3,
-                     arm_pos=(0.90, -0.15, 0.05)),
-    "glance":   dict(pupil=(1.0, 0.1), eye_r=0.125, mouth="line", yaw=-0.18),
-    "frown":    dict(roll=0.30, mouth="crooked", pupil=(-0.4, 0.3), eye_r=0.10),
-    "sleepy":   dict(eye_mode="closed", mouth="o", squash=0.97),
-    "curious":  dict(pitch=-0.18, pupil=(0.0, 0.5), mouth="line", arm_angle=-0.2, arm_pos=(0.90, -0.05, 0.30)),
-    "back":     dict(yaw=math.pi),
+    "smile":   dict(),
+    "laugh":   dict(mouth="open", eye_mode="none", squash=0.94, arm_pose="belly", mouth_y=0.40,
+                    open_hw=0.31, open_depth=0.42, open_lip=0.05, open_corner=0.45, cheeks=0.08),
+    "grin":    dict(mouth="grin", mouth_y=0.27, open_hw=0.24, open_depth=0.07, open_corner=1.5, open_lip=0.0),
+    "angry":   dict(eye_mode="angry", mouth="frown", mouth_curve=1.5, mouth_w=0.19, arm_pose="hips", eye_r=0.095),
+    "glance":  dict(gaze=(-1.5, 0.1), sclera=True, iris_size=0.72, eye_r=0.11, mouth="line", yaw=-0.12),
+    "frown":   dict(roll=0.30, mouth="crooked", gaze=(-0.4, 0.3)),
+    "sleepy":  dict(eye_mode="closed", mouth="o", squash=0.97, arm_angle=-0.85),
+    "curious": dict(pitch=-0.18, gaze=(0.0, 0.6), mouth="line", arm_angle=-0.25, arm_swing=0.45),
+    "back":    dict(yaw=math.pi),
 }
 
 
@@ -325,4 +519,4 @@ if __name__ == "__main__":
             continue
         im = render(Naidan(**kw), size=int(os.environ.get("NAIDAN_SIZE", 480)), ss=int(os.environ.get("NAIDAN_SS", 3)))
         im.save(os.path.join(out, f"naidan_{name}.png"))
-        print("rendered", name, im.size)
+        print("rendered", name, im.size, flush=True)

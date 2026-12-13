@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
 .DS_Store
+# 原版 GIF 与拟合中间数据（不随仓库分发）
+sources/
+*.npy
+cmp/
