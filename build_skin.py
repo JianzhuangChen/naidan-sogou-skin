@@ -1,27 +1,40 @@
 #!/usr/bin/env python3
-"""生成「奶蛋」搜狗输入法(PC)皮肤：PNG 素材 + skin.ini + .ssf 打包。"""
-import os, io, math, struct, zlib, zipfile, random
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+"""生成「奶蛋」搜狗输入法(PC)皮肤：PNG 素材 + skin.ini + .ssf 打包。
 
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
+奶蛋形象来自 assets/cutouts/ 下的抠图（由 tools/gc.py 从原始表情动图中抠出）。
+"""
+import os, math, struct, zlib, zipfile, random
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+CUT = os.path.join(ROOT, "assets", "cutouts")
+OUT = os.path.join(ROOT, "dist")
 SRC = os.path.join(OUT, "naidan_skin")
-os.makedirs(SRC, exist_ok=True)
+STICK = os.path.join(OUT, "stickers")
+for d in (SRC, STICK):
+    os.makedirs(d, exist_ok=True)
 
 SS = 4  # 超采样倍数，绘制后缩小以抗锯齿
 
-# 配色
-CREAM = (255, 249, 228, 255)
-CREAM2 = (255, 240, 196, 255)
-BORDER = (246, 200, 80, 255)
-EGG = (255, 214, 64, 255)
-EGG_DARK = (240, 178, 30, 255)
-EGG_HI = (255, 240, 170, 255)
-EYE = (46, 170, 90, 255)
-EYE_DARK = (20, 90, 50, 255)
-MOUTH = (120, 70, 20, 255)
-BLUSH = (255, 150, 140, 150)
-PINK = (255, 140, 160, 255)
-BROWN = (130, 80, 25, 255)
+# 配色：取自奶蛋原图（芥末黄身体、蓝绿色眼睛）
+CREAM = (255, 248, 226, 255)
+CREAM2 = (250, 236, 196, 255)
+BORDER = (214, 178, 92, 255)
+MUSTARD = (196, 160, 80, 255)
+DASH = (230, 205, 140, 255)
+EYE = (62, 128, 96, 255)
+BROWN = (110, 78, 36, 255)
+PINK = (236, 140, 150, 255)
+
+EXPRESSIONS = {  # 文件名 -> 中文说明
+    "lean": "往前探",
+    "laugh": "嘿嘿笑",
+    "biglaugh": "抱肚大笑",
+    "angry": "生气叉腰",
+    "glance": "偷偷瞄",
+    "frown": "歪头皱眉",
+    "back": "转身背影",
+}
 
 
 def canvas(w, h):
@@ -32,98 +45,40 @@ def down(img, w, h):
     return img.resize((w, h), Image.LANCZOS)
 
 
-def egg_polygon(cx, cy, w, h, n=200):
-    """蛋形：上窄下宽。"""
-    pts = []
-    for i in range(n):
-        t = 2 * math.pi * i / n
-        x = math.cos(t)
-        y = math.sin(t)
-        # y<0 为上半部，收窄
-        k = 0.82 if y < 0 else 1.0
-        k2 = 1.12 if y < 0 else 0.92
-        pts.append((cx + x * w / 2 * (k + (1 - k) * (1 - abs(y))), cy + y * h / 2 * k2))
-    return pts
+def _defringe(rgb, core, radius=6):
+    """去毛边：边缘像素改用身体内侧颜色的归一化模糊（向外“渗色”），去掉混进来的灰色背景。"""
+    import numpy as np
+    c = np.asarray(core).astype(float)[..., None] / 255
+    num = np.asarray(Image.fromarray((np.asarray(rgb) * c).astype("uint8")).filter(ImageFilter.GaussianBlur(radius))).astype(float)
+    den = np.asarray(core.filter(ImageFilter.GaussianBlur(radius))).astype(float)[..., None] / 255
+    est = np.clip(num / np.maximum(den, 1e-3), 0, 255)
+    out = np.asarray(rgb).astype(float) * c + est * (1 - c)
+    return Image.fromarray(out.astype("uint8"), "RGB")
 
 
-def draw_naidan(size, mood="smile", shadow=True):
-    """画一只奶蛋，返回 size x size 的 RGBA。mood: smile / laugh / sleepy / wink"""
-    S = size * SS
-    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    cx, cy = S / 2, S * 0.53
-    ew, eh = S * 0.70, S * 0.80
+def naidan(name, height=None, width=None):
+    """读取一张奶蛋抠图：收边、去毛边、略提亮，按高或宽缩放。"""
+    im = Image.open(os.path.join(CUT, f"cut_{name}.png")).convert("RGBA")
+    alpha = im.getchannel("A")
+    a = alpha.filter(ImageFilter.MinFilter(5)).filter(ImageFilter.GaussianBlur(0.8))
+    core = alpha.point(lambda v: 255 if v > 250 else 0).filter(ImageFilter.MinFilter(7))
+    rgb = _defringe(im.convert("RGB"), core)
+    rgb = ImageEnhance.Brightness(rgb).enhance(1.12)
+    rgb = ImageEnhance.Color(rgb).enhance(1.08)
+    im = Image.merge("RGBA", (*rgb.split(), a))
+    if height:
+        w = round(im.width * height / im.height)
+        im = im.resize((w, height), Image.LANCZOS)
+    elif width:
+        h = round(im.height * width / im.width)
+        im = im.resize((width, h), Image.LANCZOS)
+    return im
 
-    if shadow:
-        sh = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-        ImageDraw.Draw(sh).ellipse(
-            (cx - ew * 0.42, cy + eh * 0.38, cx + ew * 0.42, cy + eh * 0.50), fill=(160, 110, 20, 70))
-        img = Image.alpha_composite(img, sh)
 
-    d = ImageDraw.Draw(img)
-    # 描边 + 身体
-    d.polygon(egg_polygon(cx, cy, ew + S * 0.03, eh + S * 0.03), fill=EGG_DARK)
-    d.polygon(egg_polygon(cx, cy, ew, eh), fill=EGG)
-    # 下半部阴影
-    shade = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(shade)
-    sd.polygon(egg_polygon(cx + ew * 0.06, cy + eh * 0.08, ew * 0.92, eh * 0.86), fill=(0, 0, 0, 0))
-    mask = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(mask).polygon(egg_polygon(cx, cy, ew, eh), fill=255)
-    inner = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(inner).polygon(egg_polygon(cx - ew * 0.05, cy - eh * 0.05, ew * 0.98, eh * 0.96), fill=255)
-    rim = Image.eval(Image.composite(Image.new("L", (S, S), 0), mask, inner), lambda v: v * 0.35)
-    rim = rim.filter(ImageFilter.GaussianBlur(S * 0.02))
-    img = Image.composite(Image.new("RGBA", (S, S), EGG_DARK), img, rim)
-    d = ImageDraw.Draw(img)
-    # 高光
-    hl = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(hl).ellipse(
-        (cx - ew * 0.28, cy - eh * 0.38, cx - ew * 0.12, cy - eh * 0.22), fill=200)
-    hl = hl.rotate(-25, center=(cx - ew * 0.2, cy - eh * 0.3)).filter(ImageFilter.GaussianBlur(S * 0.012))
-    img = Image.composite(Image.new("RGBA", (S, S), EGG_HI), img, hl)
-    d = ImageDraw.Draw(img)
-
-    # 眼睛
-    ey = cy - eh * 0.02
-    ex = ew * 0.17
-    er = S * 0.072
-    for sx in (-1, 1):
-        x = cx + sx * ex
-        if mood == "sleepy" or (mood == "wink" and sx == 1) or mood == "laugh":
-            # 弯弯眼
-            lw = max(2, int(S * 0.022))
-            if mood == "laugh":
-                d.arc((x - er, ey - er * 0.6, x + er, ey + er * 1.2), 200, 340, fill=EYE_DARK, width=lw)
-            else:
-                d.arc((x - er, ey - er * 1.1, x + er, ey + er * 0.7), 20, 160, fill=EYE_DARK, width=lw)
-        else:
-            d.ellipse((x - er, ey - er * 1.08, x + er, ey + er * 1.08), fill=EYE_DARK)
-            d.ellipse((x - er * 0.86, ey - er * 0.94, x + er * 0.86, ey + er * 0.94), fill=EYE)
-            d.ellipse((x - er * 0.45, ey - er * 0.55, x + er * 0.45, ey + er * 0.55), fill=EYE_DARK)
-            d.ellipse((x - er * 0.55, ey - er * 0.80, x - er * 0.05, ey - er * 0.30), fill=(255, 255, 255, 255))
-            d.ellipse((x + er * 0.15, ey + er * 0.20, x + er * 0.40, ey + er * 0.45), fill=(255, 255, 255, 220))
-
-    # 腮红
-    bl = Image.new("L", (S, S), 0)
-    bd = ImageDraw.Draw(bl)
-    for sx in (-1, 1):
-        x = cx + sx * ew * 0.30
-        bd.ellipse((x - S * 0.055, ey + er * 1.1, x + S * 0.055, ey + er * 1.1 + S * 0.04), fill=150)
-    img = Image.composite(Image.new("RGBA", (S, S), BLUSH[:3] + (255,)), img, bl.filter(ImageFilter.GaussianBlur(S * 0.008)))
-    d = ImageDraw.Draw(img)
-
-    # 小嘴
-    my = ey + er * 1.55
-    mw = S * 0.05
-    lw = max(2, int(S * 0.016))
-    if mood == "laugh":
-        d.chord((cx - mw * 1.3, my - mw * 0.6, cx + mw * 1.3, my + mw * 1.6), 0, 180, fill=MOUTH)
-        d.chord((cx - mw * 0.7, my + mw * 0.5, cx + mw * 0.7, my + mw * 1.5), 0, 180, fill=PINK)
-    elif mood == "sleepy":
-        d.ellipse((cx - mw * 0.35, my, cx + mw * 0.35, my + mw * 0.6), fill=MOUTH)
-    else:
-        d.arc((cx - mw, my - mw * 0.8, cx + mw, my + mw * 0.6), 20, 160, fill=MOUTH, width=lw)
-    return down(img, size, size)
+def soft_shadow(size, box, alpha=60, blur=3):
+    sh = Image.new("RGBA", size, (0, 0, 0, 0))
+    ImageDraw.Draw(sh).ellipse(box, fill=(90, 60, 20, alpha))
+    return sh.filter(ImageFilter.GaussianBlur(blur))
 
 
 def star(d, cx, cy, r, fill, points=5):
@@ -141,21 +96,31 @@ def heart(d, cx, cy, r, fill):
     d.polygon([(cx - r * 0.97, cy - r * 0.05), (cx + r * 0.97, cy - r * 0.05), (cx, cy + r)], fill=fill)
 
 
-def panel(w, h, radius=14, deco=True, seed=1):
-    """奶油色圆角面板，带蛋黄描边与圆点。"""
+def panel(w, h, radius=14, seed=1):
+    """奶油色圆角面板，芥末黄描边，散落小圆点。"""
     img = canvas(w, h)
     d = ImageDraw.Draw(img)
-    r = radius * SS
-    b = 2 * SS
+    r, b = radius * SS, 2 * SS
     d.rounded_rectangle((0, 0, w * SS - 1, h * SS - 1), r, fill=BORDER)
     d.rounded_rectangle((b, b, w * SS - 1 - b, h * SS - 1 - b), r - b, fill=CREAM)
-    if deco:
-        rnd = random.Random(seed)
-        for _ in range(int(w * h / 900)):
-            x = rnd.uniform(radius, w - radius) * SS
-            y = rnd.uniform(6, h - 6) * SS
-            rr = rnd.uniform(1.5, 3) * SS
-            d.ellipse((x - rr, y - rr, x + rr, y + rr), fill=CREAM2)
+    rnd = random.Random(seed)
+    for _ in range(int(w * h / 900)):
+        x = rnd.uniform(radius, w - radius) * SS
+        y = rnd.uniform(6, h - 6) * SS
+        rr = rnd.uniform(1.5, 3) * SS
+        d.ellipse((x - rr, y - rr, x + rr, y + rr), fill=CREAM2)
+    return img
+
+
+def dashed(d, x0, x1, y):
+    for x in range(x0, x1, 8):
+        d.line((x * SS, y * SS, (x + 4) * SS, y * SS), fill=DASH, width=SS)
+
+
+def clip_to(img, mask_img):
+    """把贴在面板上的内容裁进面板的圆角范围。"""
+    a = Image.composite(img.getchannel("A"), Image.new("L", img.size, 0), mask_img.getchannel("A"))
+    img.putalpha(a)
     return img
 
 
@@ -165,36 +130,37 @@ def paste(dst, src, x, y):
 
 # ---------- 横排候选栏 ----------
 def make_horizontal():
-    W, H = 360, 76
-    img = panel(W, H, seed=3)
+    W, H = 380, 80
+    base = panel(W, H, seed=3)
+    dashed(ImageDraw.Draw(base), 14, W - 96, 34)
+    img = down(base, W, H)
+    # 右侧：完整的奶蛋（往前探），站在面板底边
+    egg = naidan("lean", height=70)
+    ex, ey = W - egg.width - 10, H - egg.height - 4
+    paste(img, soft_shadow(img.size, (ex + 8, H - 12, ex + egg.width - 8, H - 3)), 0, 0)
+    paste(img, egg, ex, ey)
     d = ImageDraw.Draw(img)
-    # 拼音区与候选区之间的分隔虚线
-    for x in range(14, W - 80, 8):
-        d.line(((x) * SS, 33 * SS, (x + 4) * SS, 33 * SS), fill=(246, 210, 120, 255), width=SS)
-    img = down(img, W, H)
-    # 右侧奶蛋
-    egg = draw_naidan(70, "smile")
-    paste(img, egg, W - 74, 3)
-    d = ImageDraw.Draw(img)
-    star(d, W - 82, 14, 5, (255, 200, 60, 255))
-    heart(d, W - 12, 60, 4, PINK)
+    star(d, ex - 6, 14, 4.5, MUSTARD)
+    heart(d, W - 10, 14, 3.5, PINK)
     img.save(os.path.join(SRC, "bg_h.png"))
     return W, H
 
 
 # ---------- 竖排候选框 ----------
 def make_vertical():
-    W, H = 200, 260
-    img = panel(W, H, seed=7)
+    W, H = 210, 280
+    base = panel(W, H, seed=7)
+    dashed(ImageDraw.Draw(base), 14, W - 14, 34)
+    img = down(base, W, H)
+    shape = img.copy()
+    # 右下角：抱肚大笑的奶蛋从底边探出来
+    egg = naidan("biglaugh", width=98)
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    paste(layer, egg, W - egg.width - 6, H - egg.height + 8)
+    paste(img, clip_to(layer, shape), 0, 0)
     d = ImageDraw.Draw(img)
-    for x in range(14, W - 14, 8):
-        d.line((x * SS, 34 * SS, (x + 4) * SS, 34 * SS), fill=(246, 210, 120, 255), width=SS)
-    img = down(img, W, H)
-    egg = draw_naidan(64, "wink")
-    paste(img, egg, W - 66, H - 66)
-    d = ImageDraw.Draw(img)
-    star(d, W - 70, H - 58, 5, (255, 200, 60, 255))
-    heart(d, W - 16, H - 70, 4, PINK)
+    star(d, W - 112, H - 70, 4.5, MUSTARD)
+    heart(d, W - 14, H - 96, 3.5, PINK)
     img.save(os.path.join(SRC, "bg_v.png"))
     return W, H
 
@@ -226,8 +192,7 @@ def icon_text(txt, fg, bg):
 
 def icon_moon(full):
     img, d = icon_base()
-    c = ICON * SS / 2
-    r = ICON * SS * 0.36
+    c, r = ICON * SS / 2, ICON * SS * 0.36
     d.ellipse((c - r, c - r, c + r, c + r), fill=BROWN)
     if not full:
         d.ellipse((c - r * 0.4, c - r * 1.1, c + r * 1.5, c + r * 0.8), fill=(0, 0, 0, 0))
@@ -237,7 +202,7 @@ def icon_moon(full):
 def icon_punct(cn):
     img, d = icon_base()
     s = SS
-    if cn:  # 中文句号 + 逗号
+    if cn:
         d.ellipse((5 * s, 12 * s, 11 * s, 18 * s), outline=BROWN, width=2 * s)
         d.ellipse((14 * s, 13 * s, 18 * s, 17 * s), fill=BROWN)
         d.line((17 * s, 16 * s, 15 * s, 20 * s), fill=BROWN, width=2 * s)
@@ -252,7 +217,7 @@ def icon_keyboard():
     img, d = icon_base()
     s = SS
     d.rounded_rectangle((3 * s, 6 * s, 19 * s, 17 * s), 3 * s, outline=BROWN, width=2 * s)
-    for row, y in enumerate((9, 12)):
+    for y in (9, 12):
         for x in range(6, 17, 3):
             d.rectangle((x * s, y * s, (x + 1.5) * s, (y + 1.5) * s), fill=BROWN)
     d.rectangle((8 * s, 14.5 * s, 14 * s, 15.5 * s), fill=BROWN)
@@ -273,6 +238,16 @@ def icon_skin():
     return down(img, ICON, ICON)
 
 
+STATUS_ICONS = {
+    "cn_en": ("cn.png", "en.png"),
+    "biaodian": ("punct_cn.png", "punct_en.png"),
+    "quan_ban": ("full.png", "half.png"),
+    "softkeyboard": ("keyboard.png",),
+    "skinmanager": ("skin.png",),
+    "menu": ("menu.png",),
+}
+
+
 def make_statusbar():
     icons = {
         "cn.png": icon_text("C", (255, 255, 255, 255), EYE),
@@ -288,123 +263,119 @@ def make_statusbar():
     for n, im in icons.items():
         im.save(os.path.join(SRC, n))
 
-    H = 36
-    egg_w = 42
-    n_btn = 6
-    W = egg_w + n_btn * (ICON + 4) + 10
-    img = canvas(W, H)
-    d = ImageDraw.Draw(img)
+    H, head_w = 36, 50
+    W = head_w + len(STATUS_ICONS) * (ICON + 4) + 10
+    base = canvas(W, H)
+    d = ImageDraw.Draw(base)
     d.rounded_rectangle((0, 0, W * SS - 1, H * SS - 1), 18 * SS, fill=BORDER)
     d.rounded_rectangle((2 * SS, 2 * SS, W * SS - 1 - 2 * SS, H * SS - 1 - 2 * SS), 16 * SS, fill=CREAM)
-    img = down(img, W, H)
-    egg = draw_naidan(38, "smile", shadow=False)
-    paste(img, egg, 3, -1)
+    img = down(base, W, H)
+    shape = img.copy()
+    # 左端：嘿嘿笑的奶蛋脸
+    egg = naidan("laugh", width=40)
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    paste(layer, egg, 5, H - egg.height)
+    paste(img, clip_to(layer, shape), 0, 0)
     img.save(os.path.join(SRC, "status.png"))
 
-    pos = {}
-    x = egg_w
-    y = (H - ICON) // 2
-    for key in ("cn_en", "biaodian", "quan_ban", "softkeyboard", "skinmanager", "menu"):
+    pos, x, y = {}, head_w, (H - ICON) // 2
+    for key in STATUS_ICONS:
         pos[key] = (x, y)
         x += ICON + 4
     return W, H, pos
 
 
-# ---------- 皮肤预览图 ----------
+# ---------- 表情贴纸 & 预览 ----------
+def make_stickers():
+    for name in EXPRESSIONS:
+        egg = naidan(name, height=240)
+        egg.save(os.path.join(STICK, f"naidan_{name}.png"))
+
+
 def make_preview(hw, hh, sw, sh, pos):
-    W, H = 420, 300
-    img = Image.new("RGBA", (W, H), (255, 253, 245, 255))
+    W, H = 640, 400
+    img = Image.new("RGBA", (W, H), (255, 252, 242, 255))
     d = ImageDraw.Draw(img)
     rnd = random.Random(42)
-    for _ in range(18):
-        star(d, rnd.uniform(0, W), rnd.uniform(0, H), rnd.uniform(3, 7), (255, 226, 140, 255))
-    big = draw_naidan(150, "laugh")
-    paste(img, big, 20, 10)
-    for m, x in (("smile", 190), ("wink", 260), ("sleepy", 330)):
-        paste(img, draw_naidan(66, m), x, 60)
-    f = font(22)
-    d.text((200, 20), "NaiDan Skin", font=f, fill=BROWN)
+    for _ in range(22):
+        star(d, rnd.uniform(0, W), rnd.uniform(0, H), rnd.uniform(3, 6), (240, 215, 150, 255))
+    # 上排：表情一字排开
+    eggs = [naidan(n, height=84 if n != "back" else 70) for n in EXPRESSIONS]
+    gap = (W - 40 - sum(e.width for e in eggs)) / (len(eggs) - 1)
+    x = 20
+    for e in eggs:
+        paste(img, e, x, 120 - e.height)
+        x += e.width + gap
+    d.text((20, 140), "NaiDan · Sogou IME Skin", font=font(20), fill=BROWN)
+    # 横排候选栏
     h = Image.open(os.path.join(SRC, "bg_h.png"))
-    paste(img, h, (W - hw) // 2, 175)
+    paste(img, h, 20, 180)
+    # 状态栏（叠上按钮）
     s = Image.open(os.path.join(SRC, "status.png"))
-    icon_files = {"cn_en": "cn.png", "biaodian": "punct_cn.png", "quan_ban": "half.png",
-                  "softkeyboard": "keyboard.png", "skinmanager": "skin.png", "menu": "menu.png"}
-    for k, f in icon_files.items():
-        paste(s, Image.open(os.path.join(SRC, f)), *pos[k])
-    paste(img, s, (W - sw) // 2, 175 + hh + 14)
-    img.convert("RGB").save(os.path.join(SRC, "preview.png"))
-    img.convert("RGB").save(os.path.join(OUT, "preview.png"))
-    # 表情小图，顺便给用户留着用
-    for m in ("smile", "laugh", "wink", "sleepy"):
-        draw_naidan(256, m).save(os.path.join(OUT, f"naidan_{m}.png"))
+    for k, files in STATUS_ICONS.items():
+        paste(s, Image.open(os.path.join(SRC, files[0])), *pos[k])
+    paste(img, s, 20, 180 + hh + 16)
+    # 竖排候选框
+    v = Image.open(os.path.join(SRC, "bg_v.png")).resize((int(210 * 0.72), int(280 * 0.72)), Image.LANCZOS)
+    paste(img, v, W - v.width - 24, 180)
+    img = img.convert("RGB")
+    img.save(os.path.join(SRC, "preview.png"))
+    img.save(os.path.join(OUT, "preview.png"))
 
 
 def bgr(r, g, b):
     return "0x%02x%02x%02x" % (b, g, r)
 
 
-def make_ini(hw, hh, vw, vh, sw, sh, pos):
+def make_ini(pos):
+    sb = []
+    for key, files in STATUS_ICONS.items():
+        sb += [f"{key}={','.join(files)}", f"{key}_display=1", f"{key}_pos={pos[key][0]},{pos[key][1]}"]
+    sb = "\n".join(sb)
     ini = f"""[General]
 skin_name=奶蛋
-skin_version=1.0
-skin_author=Claude
+skin_version=2.0
+skin_author=JianzhuangChen
 skin_email=
-skin_info=黄澄澄的奶蛋陪你打字～ 我没法解释，因为我只是一只奶蛋
+skin_info=芥末黄的奶蛋陪你打字～ 我没法解释，因为我只是一只奶蛋
 skin_type=0
 
 [Display]
 font_ch=微软雅黑
 font_en=Segoe UI
 font_size=17
-pinyin_color={bgr(150, 100, 30)}
-zhongwen_color={bgr(90, 60, 20)}
-zhongwen_first_color={bgr(46, 150, 80)}
-comphint_color={bgr(200, 150, 60)}
+pinyin_color={bgr(140, 100, 40)}
+zhongwen_color={bgr(90, 64, 28)}
+zhongwen_first_color={bgr(*EYE[:3])}
+comphint_color={bgr(*MUSTARD[:3])}
 
 [Scheme_H1]
 pic=bg_h.png
-layout_horizontal=0,24,96
+layout_horizontal=0,24,110
 layout_vertical=0,30,30
-pinyin_marge=10,4,16,90
-zhongwen_marge=8,10,16,90
+pinyin_marge=10,4,16,100
+zhongwen_marge=8,10,16,100
 separator=
 
 [Scheme_V1]
 pic=bg_v.png
 layout_horizontal=0,20,20
-layout_vertical=0,40,72
+layout_vertical=0,40,110
 pinyin_marge=10,4,16,16
-zhongwen_marge=8,70,16,16
+zhongwen_marge=8,100,16,16
 separator=
 
 [StatusBar]
 pic=status.png
-cn_en=cn.png,en.png
-cn_en_display=1
-cn_en_pos={pos['cn_en'][0]},{pos['cn_en'][1]}
-biaodian=punct_cn.png,punct_en.png
-biaodian_display=1
-biaodian_pos={pos['biaodian'][0]},{pos['biaodian'][1]}
-quan_ban=full.png,half.png
-quan_ban_display=1
-quan_ban_pos={pos['quan_ban'][0]},{pos['quan_ban'][1]}
-softkeyboard=keyboard.png
-softkeyboard_display=1
-softkeyboard_pos={pos['softkeyboard'][0]},{pos['softkeyboard'][1]}
-skinmanager=skin.png
-skinmanager_display=1
-skinmanager_pos={pos['skinmanager'][0]},{pos['skinmanager'][1]}
-menu=menu.png
-menu_display=1
-menu_pos={pos['menu'][0]},{pos['menu'][1]}
+{sb}
 """
-    # 搜狗的 skin.ini 为 UTF-16 LE(带 BOM)，CRLF 换行
+    # 搜狗的 skin.ini 为 UTF-16 LE（带 BOM），CRLF 换行
     with open(os.path.join(SRC, "skin.ini"), "wb") as fp:
         fp.write(ini.replace("\n", "\r\n").encode("utf-16"))
 
 
 # ---------- 打包 ----------
-AES_KEY = bytes.fromhex("5236461AD385036690451628790336 23DDBE6F03FF04E3CAD57FFCA350E49ED9".replace(" ", ""))
+AES_KEY = bytes.fromhex("5236461AD385036690451628790336" "23DDBE6F03FF04E3CAD57FFCA350E49ED9")
 AES_IV = bytes.fromhex("E07AAD35E090AA038A51FD05DF8C5D0F")
 
 
@@ -459,10 +430,11 @@ def verify_encrypted(path):
 
 if __name__ == "__main__":
     hw, hh = make_horizontal()
-    vw, vh = make_vertical()
+    make_vertical()
     sw, sh, pos = make_statusbar()
+    make_stickers()
     make_preview(hw, hh, sw, sh, pos)
-    make_ini(hw, hh, vw, vh, sw, sh, pos)
+    make_ini(pos)
     pack_zip(os.path.join(OUT, "奶蛋.ssf"))
     pack_encrypted(os.path.join(OUT, "奶蛋_新版格式.ssf"))
     print("verified:", verify_encrypted(os.path.join(OUT, "奶蛋_新版格式.ssf")))

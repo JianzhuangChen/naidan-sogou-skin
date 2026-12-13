@@ -19,3 +19,15 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Scope / 适用范围:
+This license applies only to the source code in this repository (build_skin.py
+and tools/). The NaiDan character and all images derived from it
+(assets/cutouts/, and the character images and skin packages under dist/)
+are NOT covered by this license; their rights belong to the original authors.
+
+本许可证仅适用于本仓库的源代码（build_skin.py 与 tools/）。奶蛋形象及由其
+抠出、合成的图片（assets/cutouts/ 以及 dist/ 下含奶蛋的图片和皮肤包）不适用
+本许可证，版权归原作者所有。
