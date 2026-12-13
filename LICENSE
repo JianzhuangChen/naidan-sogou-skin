@@ -22,12 +22,11 @@ SOFTWARE.
 
 ---
 
-Scope / 适用范围:
-This license applies only to the source code in this repository (build_skin.py
-and tools/). The NaiDan character and all images derived from it
-(assets/cutouts/, and the character images and skin packages under dist/)
-are NOT covered by this license; their rights belong to the original authors.
+Note / 说明:
+The code and the rendered images in this repository are covered by the MIT
+license above. The "NaiDan" character concept belongs to its original creator;
+the NaiDan in this project is an independently modeled and rendered fan work
+that does not contain pixels from the original images.
 
-本许可证仅适用于本仓库的源代码（build_skin.py 与 tools/）。奶蛋形象及由其
-抠出、合成的图片（assets/cutouts/ 以及 dist/ 下含奶蛋的图片和皮肤包）不适用
-本许可证，版权归原作者所有。
+本仓库的代码与渲染出的图片适用上述 MIT 协议。“奶蛋”角色形象的创意归原作者
+所有；本项目中的奶蛋为参考原版表情自行建模渲染的同人作品，不含原图像素。

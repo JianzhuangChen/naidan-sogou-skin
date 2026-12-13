@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """生成「奶蛋」搜狗输入法(PC)皮肤：PNG 素材 + skin.ini + .ssf 打包。
 
-奶蛋形象来自 assets/cutouts/ 下的抠图（由 tools/gc.py 从原始表情动图中抠出）。
+奶蛋形象由 tools/naidan_model.py 的参数化 3D 模型渲染，结果存放在 assets/model/。
 """
 import os, math, struct, zlib, zipfile, random
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-CUT = os.path.join(ROOT, "assets", "cutouts")
+MODEL = os.path.join(ROOT, "assets", "model")
 OUT = os.path.join(ROOT, "dist")
 SRC = os.path.join(OUT, "naidan_skin")
 STICK = os.path.join(OUT, "stickers")
@@ -27,12 +27,13 @@ BROWN = (110, 78, 36, 255)
 PINK = (236, 140, 150, 255)
 
 EXPRESSIONS = {  # 文件名 -> 中文说明
-    "lean": "往前探",
-    "laugh": "嘿嘿笑",
-    "biglaugh": "抱肚大笑",
-    "angry": "生气叉腰",
+    "smile": "微笑",
+    "laugh": "哈哈大笑",
+    "angry": "生气",
     "glance": "偷偷瞄",
-    "frown": "歪头皱眉",
+    "frown": "歪头撇嘴",
+    "sleepy": "困了",
+    "curious": "抬头看",
     "back": "转身背影",
 }
 
@@ -45,33 +46,13 @@ def down(img, w, h):
     return img.resize((w, h), Image.LANCZOS)
 
 
-def _defringe(rgb, core, radius=6):
-    """去毛边：边缘像素改用身体内侧颜色的归一化模糊（向外“渗色”），去掉混进来的灰色背景。"""
-    import numpy as np
-    c = np.asarray(core).astype(float)[..., None] / 255
-    num = np.asarray(Image.fromarray((np.asarray(rgb) * c).astype("uint8")).filter(ImageFilter.GaussianBlur(radius))).astype(float)
-    den = np.asarray(core.filter(ImageFilter.GaussianBlur(radius))).astype(float)[..., None] / 255
-    est = np.clip(num / np.maximum(den, 1e-3), 0, 255)
-    out = np.asarray(rgb).astype(float) * c + est * (1 - c)
-    return Image.fromarray(out.astype("uint8"), "RGB")
-
-
 def naidan(name, height=None, width=None):
-    """读取一张奶蛋抠图：收边、去毛边、略提亮，按高或宽缩放。"""
-    im = Image.open(os.path.join(CUT, f"cut_{name}.png")).convert("RGBA")
-    alpha = im.getchannel("A")
-    a = alpha.filter(ImageFilter.MinFilter(5)).filter(ImageFilter.GaussianBlur(0.8))
-    core = alpha.point(lambda v: 255 if v > 250 else 0).filter(ImageFilter.MinFilter(7))
-    rgb = _defringe(im.convert("RGB"), core)
-    rgb = ImageEnhance.Brightness(rgb).enhance(1.12)
-    rgb = ImageEnhance.Color(rgb).enhance(1.08)
-    im = Image.merge("RGBA", (*rgb.split(), a))
+    """读取一张模型渲染图，按高或宽缩放。"""
+    im = Image.open(os.path.join(MODEL, f"naidan_{name}.png")).convert("RGBA")
     if height:
-        w = round(im.width * height / im.height)
-        im = im.resize((w, height), Image.LANCZOS)
+        im = im.resize((round(im.width * height / im.height), height), Image.LANCZOS)
     elif width:
-        h = round(im.height * width / im.width)
-        im = im.resize((width, h), Image.LANCZOS)
+        im = im.resize((width, round(im.height * width / im.width)), Image.LANCZOS)
     return im
 
 
@@ -134,8 +115,8 @@ def make_horizontal():
     base = panel(W, H, seed=3)
     dashed(ImageDraw.Draw(base), 14, W - 96, 34)
     img = down(base, W, H)
-    # 右侧：完整的奶蛋（往前探），站在面板底边
-    egg = naidan("lean", height=70)
+    # 右侧：完整的微笑奶蛋，站在面板底边
+    egg = naidan("smile", height=70)
     ex, ey = W - egg.width - 10, H - egg.height - 4
     paste(img, soft_shadow(img.size, (ex + 8, H - 12, ex + egg.width - 8, H - 3)), 0, 0)
     paste(img, egg, ex, ey)
@@ -153,10 +134,10 @@ def make_vertical():
     dashed(ImageDraw.Draw(base), 14, W - 14, 34)
     img = down(base, W, H)
     shape = img.copy()
-    # 右下角：抱肚大笑的奶蛋从底边探出来
-    egg = naidan("biglaugh", width=98)
+    # 右下角：哈哈大笑的奶蛋从底边探出来
+    egg = naidan("laugh", width=104)
     layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    paste(layer, egg, W - egg.width - 6, H - egg.height + 8)
+    paste(layer, egg, W - egg.width - 6, H - egg.height + 14)
     paste(img, clip_to(layer, shape), 0, 0)
     d = ImageDraw.Draw(img)
     star(d, W - 112, H - 70, 4.5, MUSTARD)
@@ -271,10 +252,10 @@ def make_statusbar():
     d.rounded_rectangle((2 * SS, 2 * SS, W * SS - 1 - 2 * SS, H * SS - 1 - 2 * SS), 16 * SS, fill=CREAM)
     img = down(base, W, H)
     shape = img.copy()
-    # 左端：嘿嘿笑的奶蛋脸
-    egg = naidan("laugh", width=40)
+    # 左端：微笑的奶蛋从底边探出半个身子
+    egg = naidan("smile", width=40)
     layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    paste(layer, egg, 5, H - egg.height)
+    paste(layer, egg, 6, 3)
     paste(img, clip_to(layer, shape), 0, 0)
     img.save(os.path.join(SRC, "status.png"))
 
@@ -288,7 +269,7 @@ def make_statusbar():
 # ---------- 表情贴纸 & 预览 ----------
 def make_stickers():
     for name in EXPRESSIONS:
-        egg = naidan(name, height=240)
+        egg = naidan(name, height=256)
         egg.save(os.path.join(STICK, f"naidan_{name}.png"))
 
 
@@ -300,7 +281,7 @@ def make_preview(hw, hh, sw, sh, pos):
     for _ in range(22):
         star(d, rnd.uniform(0, W), rnd.uniform(0, H), rnd.uniform(3, 6), (240, 215, 150, 255))
     # 上排：表情一字排开
-    eggs = [naidan(n, height=84 if n != "back" else 70) for n in EXPRESSIONS]
+    eggs = [naidan(n, height=66) for n in EXPRESSIONS]
     gap = (W - 40 - sum(e.width for e in eggs)) / (len(eggs) - 1)
     x = 20
     for e in eggs:
@@ -337,7 +318,7 @@ skin_name=奶蛋
 skin_version=2.0
 skin_author=JianzhuangChen
 skin_email=
-skin_info=芥末黄的奶蛋陪你打字～ 我没法解释，因为我只是一只奶蛋
+skin_info=圆滚滚的奶蛋陪你打字～ 我没法解释，因为我只是一只奶蛋
 skin_type=0
 
 [Display]
